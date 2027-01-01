@@ -55,8 +55,9 @@ const anywhereFeatures = [
 const cliRows = [
   { cmd: "glue / glue code", desc: "Interactive terminal coding TUI (--continue, --select, --model, --prompt)." },
   { cmd: "glue job init", desc: "Doctor preflight + one-time QR phone pairing (~/.config/glue/config.yaml, 0600)." },
-  { cmd: 'glue --remote "<goal>"', desc: "Dispatch to an AX gVisor sandbox (-i interactive, --snapshot, --verify, --attempts, --issue)." },
-  { cmd: "glue remote setup", desc: "One-time opt-in cluster gateway with Cloudflare Access & Tunnel (0 idle AX workers)." },
+  { cmd: 'glue --remote "<goal>"', desc: "Dispatch to an AX gVisor sandbox (-i interactive, --snapshot, --workspace, --verify, --attempts, --issue)." },
+  { cmd: "glue remote setup", desc: "One-time opt-in cluster gateway with Cloudflare Access & zero-secret AX Gateway credentials (0 idle AX workers)." },
+  { cmd: "glue job share | shares | unshare", desc: "Create (--role viewer|participant|editor, --app-only, --ttl, --qr), list, or instantly revoke zero-account share links." },
   { cmd: "glue job ui [--tunnel]", desc: "Instant local browser UI with #token magic link (and optional cloudflared phone QR)." },
   { cmd: "glue job attach | list | show", desc: "Live resumable transcript (Ctrl-C detaches) or cached status without waking suspended tasks." },
   { cmd: "glue job say | answer", desc: "Steer a running maker (--interrupt) or unblock a question/permission from any terminal." },
@@ -176,8 +177,8 @@ const tuiFeatures = [
         your checkout.
       </p>
       <div class="flex flex-wrap items-center gap-3 mb-10">
-        <a href="https://github.com/erain/glue#the-glue-cli" class="btn btn-solid" rel="noopener">
-          [ get started ]
+        <a href="/tutorial" class="btn btn-solid">
+          [ k8s shared spaces tutorial ]
         </a>
         <a href="https://github.com/erain/glue/blob/main/docs/remote-quickstart.md" class="btn btn-ghost" rel="noopener">
           [ remote in 5 min ]
@@ -258,27 +259,28 @@ const tuiFeatures = [
     </div>
   </Section>
 
-  <Section num="03" id="anywhere" eyebrow="Anywhere UX" title="Close the laptop: lock-screen buttons, Zero-Trust browser & teleport.">
+  <Section num="03" id="spaces" eyebrow="Shared Spaces &amp; Anywhere UX" title="Zero-secret sandboxes, Live Micro-Apps, and one-link collaboration.">
     <p>
-      Add an opt-in, bookmarkable browser workspace to your cluster in one command
-      (<a href="https://github.com/erain/glue/blob/main/docs/adr/0021-opt-in-cluster-gateway-cloudflare-access.md" rel="noopener">ADR-0021</a>) —
-      or run <code>glue job ui --open --tunnel</code> for an instant local magic-link
-      UI with a phone QR code. Idle sandboxes suspend to disk at <strong>0 CPU</strong>,
-      and read-only views never wake them.
+      Run <code>glue remote setup</code> once to deploy a 1-pod <code>glue-gateway</code>
+      behind <strong>Cloudflare Access</strong> with <strong>zero-secret AX Gateway credential injection</strong>
+      (<a href="https://github.com/erain/glue/blob/main/docs/adr/0021-opt-in-cluster-gateway-cloudflare-access.md" rel="noopener">ADR-0021</a>,
+      <a href="https://github.com/erain/glue/blob/main/docs/adr/0022-shared-spaces-zero-secret-gateway-and-live-apps.md" rel="noopener">ADR-0022</a>) —
+      real API keys live in a labeled <code>ax.io/credential: "true"</code> Kubernetes Secret and never enter the sandbox.
+      Turn any interactive space into a live micro-app under <code>.glue/app/</code> (with durable <code>./kv</code> storage),
+      invite teammates via zero-account <code>glue job share</code> links, and suspend to <strong>0 AX workers</strong> when idle.
     </p>
     <div class="cap-grid mt-6 mb-6">
       <div class="term">
         <div class="term-bar">
           <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
-          <span class="term-title">https://glue.acme.dev/#/jobs/job-7c4e91a0</span>
+          <span class="term-title">split-screen · chat ↔ live app (/apps/job-30394f66b472/)</span>
         </div>
-        <pre class="term-body"><code><span class="tok-g">✓ CF Access:</span> dev@acme.dev <span class="tok-d">(0 idle AX workers)</span>
+        <pre class="term-body"><code><span class="tok-g">✓ Zero-secret AX Gateway</span> <span class="tok-d">(ax.io/credential=true)</span>
 
-<span class="tok-b">Interactive Chat</span> <span class="tok-d">→</span> <span class="tok-g">edit_file</span> limiter/retry.go <span class="tok-g">✓</span>
-<span class="tok-a">[ Run Autonomously ]</span> verify: <span class="tok-c">go test -race ./...</span>
-
-<span class="tok-g">ACHIEVED</span> <span class="tok-d">·</span> EXIT 0 <span class="tok-d">·</span> +42 -3
-<span class="tok-g">▶</span> <span class="tok-b">[ Open Draft PR #142 ]</span></code></pre>
+<span class="tok-b">Owner:</span> Build Kyoto Trip Votes in .glue/app/ + ./kv
+<span class="tok-g">▶</span> <span class="tok-b">Live App</span> renders split-screen <span class="tok-d">·</span> idle → <span class="tok-a">0 workers</span>
+<span class="tok-g">$</span> glue job share <span class="tok-a">--role participant --qr</span>
+<span class="tok-c">Guest:</span> opens /s/share_… → wakes in <span class="tok-g">1.4s</span> <span class="tok-d">·</span> edits live!</code></pre>
       </div>
       <div class="term">
         <div class="term-bar">
@@ -294,13 +296,14 @@ At MaxAttempts (5), cap delay or error?
 <span class="tok-g">✓ Woke sandbox in 1.4s</span> <span class="tok-d">· token redacted</span></code></pre>
       </div>
     </div>
-    <pre><code><span class="tok-d"># one-time cluster browser workspace (Cloudflare Access JWT + Tunnel, 0 AX workers used)</span>
+    <pre><code><span class="tok-d"># one-time zero-secret cluster gateway (Cloudflare Access + ax.io/credential=true Secret)</span>
 <span class="tok-g">$</span> glue remote setup <span class="tok-a">--public-url</span> https://glue.acme.dev \
     <span class="tok-a">--cf-team</span> acme.cloudflareaccess.com <span class="tok-a">--cf-aud</span> &lt;aud&gt; <span class="tok-a">--allow-email</span> you@acme.dev \
     <span class="tok-a">--tunnel-token</span> <span class="tok-c">"$CLOUDFLARE_TUNNEL_TOKEN"</span>
 
-<span class="tok-d"># back at your desk: pull git changes + provider-neutral session briefing into local TUI</span>
-<span class="tok-g">$</span> glue job teleport job-7c4e91a0</code></pre>
+<span class="tok-d"># share live space without accounts, revoke instantly, or teleport changes + context home</span>
+<span class="tok-g">$</span> glue job share job-30394f66b472 <span class="tok-a">--role participant --ttl 24h --qr</span>
+<span class="tok-g">$</span> glue job teleport job-30394f66b472</code></pre>
     <div class="cap-grid mt-8">
       {anywhereFeatures.map((c) => (
         <div class="cap-card">
@@ -310,10 +313,11 @@ At MaxAttempts (5), cap delay or error?
       ))}
     </div>
     <p class="mt-8">
-      Verified on every release against a live Kind + gVisor + headless Chrome stack by
-      <a href="https://github.com/erain/glue/blob/main/scripts/demo/aha.sh" rel="noopener"><code>scripts/demo/aha.sh</code></a>
+      Follow the complete <a href="/tutorial"><strong>Zero-to-One Kubernetes Tutorial</strong></a>, or run the live cluster exit gates:
+      <a href="https://github.com/erain/glue/blob/main/scripts/demo/aha.sh" rel="noopener"><code>scripts/demo/aha.sh</code></a>,
+      <a href="https://github.com/erain/glue/blob/main/scripts/demo/anywhere.sh" rel="noopener"><code>scripts/demo/anywhere.sh</code></a>,
       and
-      <a href="https://github.com/erain/glue/blob/main/scripts/demo/anywhere.sh" rel="noopener"><code>scripts/demo/anywhere.sh</code></a>.
+      <a href="https://github.com/erain/glue/blob/main/scripts/demo/shared-spaces.sh" rel="noopener"><code>scripts/demo/shared-spaces.sh</code></a>.
     </p>
   </Section>
 

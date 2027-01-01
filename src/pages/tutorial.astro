@@ -1,0 +1,461 @@
+---
+import Base from "../layouts/Base.astro";
+import Section from "../components/Section.astro";
+
+const title = "Zero-to-One Kubernetes Tutorial — Glue Shared Spaces on AX";
+const description =
+  "Step-by-step guide to installing Agent Substrate v1.1.0, AX main, and zero-secret Glue Shared Spaces on Kubernetes — from cluster bootstrap to zero-account live micro-app collaboration and local TUI teleport.";
+
+const shareRoles = [
+  { role: "viewer", allowed: "Read job, transcript, live app (/apps/{id}/), and diff", blocked: "All mutations (chat, KV PUT/POST/DELETE, permissions, shares, other jobs)" },
+  { role: "participant", allowed: "viewer + chat messages, ask_user answers, Live App KV writes", blocked: "Permission approvals, Run Autonomously, Draft PR, cancel, shares" },
+  { role: "editor", allowed: "participant + approve/deny permissions, Run Autonomously, Draft PR, cancel", blocked: "Purge delete, share link management, API tokens, other jobs" },
+  { role: "--app-only", allowed: "Full-bleed Live App shell (plus optional tweak drawer for participant/editor)", blocked: "Job list, code diffs, raw results, terminal chrome" },
+];
+
+const troubleshoot = [
+  {
+    title: "Local registry push returns connection refused on 127.0.0.1:30500",
+    body: "Existing clusters expose the in-cluster registry as <code>ax-system/svc/registry:5000</code>. Forward it before pushing: <code>kubectl -n ax-system port-forward --address=127.0.0.1 svc/registry 30500:5000</code>.",
+  },
+  {
+    title: "AX Gateway rejects Secret reference at task creation",
+    body: "Verify <code>ax-system/glue-ax-credentials</code> carries the label <code>ax.io/credential=true</code> and that <code>ate-system/k8s-credential-provider</code> is Ready. Re-run <code>glue remote setup</code> to sync labels cleanly.",
+  },
+  {
+    title: "Guest visits /s/&lt;token&gt; behind Cloudflare Access and hits CF login",
+    body: "Add a Cloudflare Access <strong>Bypass</strong> policy for paths <code>/s/*</code>, <code>/apps/*</code>, <code>/static/*</code>, and <code>/v1/session</code> on your gateway hostname so guests with valid share cookies never need a Zero-Trust account while owner routes stay protected.",
+  },
+  {
+    title: "Need a clean teardown or preflight check?",
+    body: "Run <code>glue job doctor</code> to diagnose kubeconfig, AX mTLS, image digest, GitHub push access, and keys. Run <code>glue remote down --purge-pvc</code> to remove <code>glue-gateway</code> and its Secrets completely.",
+  },
+];
+---
+
+<Base title={title} description={description}>
+  <section class="border-b border-line">
+    <div class="max-w-3xl mx-auto px-6 pt-14 pb-14 sm:pt-18 sm:pb-16">
+      <div class="text-xs text-ink-muted tracking-wider mb-5">
+        <span class="text-accent">[</span> zero-to-one guide <span class="text-accent">·</span> kubernetes + ax main + substrate v1.1.0 <span class="text-accent">·</span> ~15 min <span class="text-accent">]</span>
+      </div>
+      <h1 class="text-2xl sm:text-[2.25rem] font-bold tracking-tight text-ink leading-[1.18] mb-5">
+        Deploy <span class="glow">Glue Shared Spaces</span> on Kubernetes.
+      </h1>
+      <p class="text-base text-ink-soft leading-relaxed max-w-2xl mb-8">
+        Go from a bare Kubernetes cluster (or local workstation with <code>kind</code>)
+        to isolated gVisor coding sandboxes, zero-secret AX <code>Gateway</code> credential
+        injection, zero-account collaborative share links, and serverless agent-built
+        Live Micro-Apps that suspend to <strong>0 workers</strong> when idle and wake in
+        <strong>~1.4 seconds</strong>.
+      </p>
+      <div class="step-pills mb-8">
+        <a href="#arch" class="step-pill"><span>01</span> Architecture</a>
+        <a href="#prereqs" class="step-pill"><span>02</span> Prerequisites</a>
+        <a href="#install-ax" class="step-pill"><span>03</span> Install AX on K8s</a>
+        <a href="#gateway" class="step-pill"><span>04</span> Zero-Secret Gateway</a>
+        <a href="#live-app" class="step-pill"><span>05</span> Build &amp; Share Live App</a>
+        <a href="#skills-mcp" class="step-pill"><span>06</span> Skills, MCP &amp; Teleport</a>
+        <a href="#verify" class="step-pill"><span>07</span> E2E Gate &amp; Debug</a>
+      </div>
+      <div class="flex flex-wrap items-center gap-3">
+        <a href="#install-ax" class="btn btn-solid">[ start step 1 ]</a>
+        <a href="https://github.com/erain/glue/blob/main/docs/remote-mode-phase5-shared-spaces.md" class="btn btn-ghost" rel="noopener">[ architecture spec ]</a>
+        <a href="https://github.com/erain/glue/blob/main/CONTRIBUTING.md" class="btn btn-ghost" rel="noopener">[ contributor guide ]</a>
+      </div>
+    </div>
+  </section>
+
+  <Section num="01" id="arch" tone="soft" eyebrow="Architecture" title="Zero-secret sandboxes, scoped share links, and serverless Live Apps.">
+    <p>
+      Every Glue space runs inside its own gVisor micro-sandbox managed by
+      <a href="https://github.com/google/ax" rel="noopener">AX</a> on top of
+      <a href="https://github.com/agent-substrate/substrate" rel="noopener">Agent Substrate v1.1.0</a>.
+      Real API keys never enter the container: AX <code>Gateway</code> injects credentials on
+      egress via <code>https.effects.replace_headers</code>, while <code>glue-gateway</code>
+      handles Cloudflare Access, scoped guest links, and auto-wakeup over <code>atenet-router</code> mTLS.
+    </p>
+    <div class="term mt-6">
+      <div class="term-bar">
+        <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
+        <span class="term-title">topology · kubernetes + ax main + zero-secret gateway</span>
+      </div>
+      <pre class="term-body"><code><span class="tok-b">Owner (CF Access / CLI)</span>   <span class="tok-c">Guest (zero-account /s/&lt;token&gt;)</span>
+         │                               │
+         └───────────────┬───────────────┘
+                         ▼
+       ┌─────────────────────────────────────────┐
+       │ <span class="tok-g">glue-gateway</span> (1 pod · 0 AX workers)     │
+       │ · SHA-256 shares + RBAC + CSP strip     │
+       │ · singleflight auto-wakeup on visit     │
+       └─────────────────┬───────────────────────┘
+                         │ <span class="tok-d">atenet-router mTLS</span>
+                         ▼
+       ┌─────────────────────────────────────────┐
+       │ <span class="tok-a">AX gVisor Task</span> (runnerless glue-task)   │
+       │ · glue serve + .glue/app/ + ./kv        │
+       │ · holds ONLY "ax-gateway-placeholder"   │
+       │ · suspends to 0 CPU when idle           │
+       └─────────────────┬───────────────────────┘
+                         │ <span class="tok-d">default-deny egress</span>
+                         ▼
+       ┌─────────────────────────────────────────┐
+       │ <span class="tok-g">AX Gateway</span> (replaceHeaders)             │
+       │ · ate-secret://k8s.io/default/          │
+       │   ax-system/glue-ax-credentials         │
+       │ · injects key ONLY to Gemini / GitHub   │
+       └─────────────────────────────────────────┘</code></pre>
+    </div>
+    <div class="cap-grid mt-6">
+      <div class="cap-card">
+        <h3>Zero-Secret Sandboxes</h3>
+        <p><code>ax-system/glue-ax-credentials</code> is labeled <code>ax.io/credential: "true"</code>. Inside the sandbox, <code>glue-daemon</code> sees only <code>ax-gateway-placeholder</code> — prompt injection cannot steal keys.</p>
+      </div>
+      <div class="cap-card">
+        <h3>Strict Live App Isolation</h3>
+        <p><code>glue serve</code> serves <code>.glue/app/</code> via Go <code>os.OpenRoot</code>. <code>glue-gateway</code> strips visitor <code>Cookie</code>/<code>Authorization</code> inbound and <code>Set-Cookie</code> outbound with <code>frame-ancestors 'self'</code> CSP.</p>
+      </div>
+    </div>
+  </Section>
+
+  <Section num="02" id="prereqs" eyebrow="Prerequisites" title="What you need before starting.">
+    <p>
+      You can run this stack on any Kubernetes <code>v1.32+</code> cluster with containerd
+      and gVisor support (such as a 3-node Multipass <code>y8s</code> cluster, GKE, or EKS),
+      or let <code>scripts/ax-dev/up.sh</code> create a local <code>kind</code> cluster on Linux.
+    </p>
+    <div class="cap-grid mt-6">
+      <div class="cap-card">
+        <h3>Workstation CLI tools</h3>
+        <p><code>go</code> 1.25+, <code>docker</code>, <code>kubectl</code>, and <code>gh</code> (authenticated via <code>gh auth login</code> with push scope to a test repo).</p>
+      </div>
+      <div class="cap-card">
+        <h3>Model API key</h3>
+        <p>Export <code>GEMINI_API_KEY</code> (default coding model: <code>gemini-3-flash-preview</code>) or <code>OPENROUTER_API_KEY</code> / <code>DEEPSEEK_API_KEY</code>.</p>
+      </div>
+    </div>
+    <div class="term mt-6">
+      <div class="term-bar">
+        <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
+        <span class="term-title">clone repo &amp; verify prerequisites</span>
+        <button class="copy-btn" type="button" data-copy>copy</button>
+      </div>
+      <pre class="term-body"><code>git clone https://github.com/erain/glue.git
+cd glue
+go install ./cmd/glue
+./scripts/ax-dev/prereqs.sh</code></pre>
+    </div>
+  </Section>
+
+  <Section num="03" id="install-ax" tone="soft" eyebrow="Step 1 · Cluster Bootstrap" title="Install Agent Substrate v1.1.0 &amp; AX main on Kubernetes.">
+    <p>
+      <code>scripts/ax-dev/up.sh</code> installs Agent Substrate <code>v1.1.0</code>
+      (<code>ate-system</code>, <code>k8s-credential-provider</code>, <code>atenet-egress</code>,
+      gVisor worker pool) and builds/deploys <code>google/ax</code> <code>main</code>
+      (<code>ax-server</code> + read-only <code>ax-runner-volume</code>). Pass
+      <code>KUBE_CONTEXT=&lt;your-context&gt;</code> to target an existing cluster such as
+      <code>y8s</code>, or omit it to stand up a local <code>kind-glue-ax</code> cluster.
+    </p>
+    <div class="term mt-6">
+      <div class="term-bar">
+        <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
+        <span class="term-title">step 1a · install substrate v1.1.0 + ax main + build runnerless task image</span>
+        <button class="copy-btn" type="button" data-copy>copy</button>
+      </div>
+      <pre class="term-body"><code># Use your existing Kubernetes context (or omit KUBE_CONTEXT for local kind):
+export KUBE_CONTEXT=y8s
+
+# 1. Bootstrap Agent Substrate v1.1.0 + AX main + in-cluster registry:
+KUBE_CONTEXT="$KUBE_CONTEXT" ./scripts/ax-dev/up.sh
+
+# 2. Build &amp; push the runnerless glue-task image (Go, Node, Python, git, glue):
+KUBE_CONTEXT="$KUBE_CONTEXT" ./scripts/ax-dev/build-task-image.sh
+
+# 3. Export GLUE_AX_CONTEXT and digest-pinned GLUE_TASK_IMAGE into your shell:
+source &lt;(KUBE_CONTEXT="$KUBE_CONTEXT" ./scripts/ax-dev/env.sh)</code></pre>
+    </div>
+    <p class="mt-6">
+      Now verify every control-plane component and run the 6-assertion AX platform smoke test:
+    </p>
+    <div class="term mt-4">
+      <div class="term-bar">
+        <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
+        <span class="term-title">step 1b · cluster readiness &amp; smoke test</span>
+        <button class="copy-btn" type="button" data-copy>copy</button>
+      </div>
+      <pre class="term-body"><code>./scripts/ax-dev/status.sh
+./scripts/ax-dev/smoke.sh</code></pre>
+    </div>
+    <div class="term mt-4">
+      <div class="term-bar">
+        <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
+        <span class="term-title">expected output</span>
+      </div>
+      <pre class="term-body"><code><span class="tok-g">ate-system</span>     ready (atenet-router, k8s-credential-provider, atenet-egress)
+<span class="tok-g">ax-system</span>      ready (ax-server, registry)
+<span class="tok-g">ate-workers</span>    ready (2/2 gVisor workers)
+<span class="tok-g">SMOKE OK</span>       create · resume · exec · suspend · resume · egress allow/deny</code></pre>
+    </div>
+  </Section>
+
+  <Section num="04" id="gateway" eyebrow="Step 2 · Zero-Secret Gateway" title="Deploy glue-gateway with AX Gateway credential injection.">
+    <p>
+      <code>glue remote setup</code> builds and deploys a 1-pod <code>glue-gateway</code>
+      in namespace <code>glue-gateway</code> (consuming <strong>0 AX worker slots</strong>).
+      By default (<code>--credential-mode=gateway</code>), it writes your
+      <code>GEMINI_API_KEY</code> and GitHub token into a Kubernetes Secret
+      <code>ax-system/glue-ax-credentials</code> labeled <code>ax.io/credential: "true"</code>
+      and keeps LLM keys completely out of <code>glue-gateway-secrets</code>.
+    </p>
+    <div class="term mt-6">
+      <div class="term-bar">
+        <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
+        <span class="term-title">option a · quick local evaluation (port-forward + dev-token)</span>
+        <button class="copy-btn" type="button" data-copy>copy</button>
+      </div>
+      <pre class="term-body"><code>export GEMINI_API_KEY="your-gemini-key"
+export GW_TOKEN="dev-shared-spaces-token"
+
+# Forward the in-cluster registry once if pushing a local gateway image:
+kubectl --context="$KUBE_CONTEXT" -n ax-system \
+  port-forward --address=127.0.0.1 svc/registry 30500:5000 &amp;
+
+GLUE_AX_REGISTRY=127.0.0.1:30500 \
+  glue remote setup --build-local --dev-token="$GW_TOKEN" \
+    --context "$KUBE_CONTEXT"
+
+# Forward the browser portal to localhost:8800:
+kubectl --context="$KUBE_CONTEXT" -n glue-gateway \
+  port-forward --address=127.0.0.1 svc/glue-gateway 8800:8800 &amp;</code></pre>
+    </div>
+    <div class="term mt-4">
+      <div class="term-bar">
+        <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
+        <span class="term-title">option b · production HTTPS behind Cloudflare Access + Tunnel</span>
+        <button class="copy-btn" type="button" data-copy>copy</button>
+      </div>
+      <pre class="term-body"><code>glue remote setup \
+  --public-url https://glue.example.com \
+  --cf-team yourteam.cloudflareaccess.com \
+  --cf-aud &lt;your-access-aud&gt; \
+  --allow-email you@example.com \
+  --tunnel-token "$CLOUDFLARE_TUNNEL_TOKEN" \
+  --context "$KUBE_CONTEXT"</code></pre>
+    </div>
+    <p class="mt-6">
+      Confirm the zero-secret boundary immediately after deployment:
+    </p>
+    <div class="term mt-4">
+      <div class="term-bar">
+        <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
+        <span class="term-title">verify zero-secret boundary &amp; gateway health</span>
+        <button class="copy-btn" type="button" data-copy>copy</button>
+      </div>
+      <pre class="term-body"><code>glue remote status --context "$KUBE_CONTEXT"
+kubectl --context="$KUBE_CONTEXT" -n ax-system get secret glue-ax-credentials \
+  -o jsonpath='&#123;.metadata.labels.ax\.io/credential&#125;&#123;"\n"&#125;'   # -&gt; true
+kubectl --context="$KUBE_CONTEXT" -n glue-gateway get secret glue-gateway-secrets \
+  -o jsonpath='&#123;.data&#125;' | jq 'keys'                          # -&gt; no GEMINI_API_KEY</code></pre>
+    </div>
+  </Section>
+
+  <Section num="05" id="live-app" tone="soft" eyebrow="Step 3 · Hands-On Walkthrough" title="Build a Live Micro-App, suspend to 0 workers, share &amp; collaborate.">
+    <p>
+      Open <code>http://127.0.0.1:8800/#token=$GW_TOKEN</code> (or your Cloudflare Access
+      <code>public_url</code>), click <strong>New job</strong>, select <strong>Interactive</strong>,
+      point it at any GitHub repository (e.g. a sandbox repo), and ask Glue to build an app under
+      <code>.glue/app/index.html</code> backed by relative <code>./kv/votes</code>:
+    </p>
+    <div class="term mt-4">
+      <div class="term-bar">
+        <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
+        <span class="term-title">prompt · interactive workspace</span>
+        <button class="copy-btn" type="button" data-copy>copy</button>
+      </div>
+      <pre class="term-body"><code>Create a clean, modern interactive web app at .glue/app/index.html
+titled "Kyoto Trip Votes" with a "Vote for Ramen" button that loads
+and persists its count via GET/PUT ./kv/votes.</code></pre>
+    </div>
+
+    <div class="shot-frame mt-6">
+      <img src="/tutorial/split-screen.png" alt="Glue WebUI split-screen showing live Transcript on the left and the agent-built Kyoto Trip Votes Live Micro-App on the right" loading="lazy" />
+      <div class="shot-caption">
+        Captured live on <code>y8s</code> (AX <code>main</code>): as soon as the agent writes <code>.glue/app/index.html</code>, the WebUI transitions automatically into a split-screen <strong>Chat ↔ Live App</strong> canvas with persistent <code>./kv</code> storage and hot-reload on every turn.
+      </div>
+    </div>
+
+    <p class="mt-8">
+      <strong>Click Vote for Ramen</strong> inside the Live App panel — it persists atomically to
+      <code>.glue/app/data.json</code> inside the sandbox. Close the browser tab: after the idle
+      window (default <code>2m</code>, configurable via <code>GLUE_SUSPEND_AFTER</code>), AX
+      automatically checkpoints the gVisor container to <code>TASK_STATE_SUSPENDED</code>
+      (<strong>0 AX workers consumed</strong>).
+    </p>
+
+    <p class="mt-4">
+      Now mint scoped zero-account share links from the <strong>Share</strong> drawer or CLI:
+    </p>
+
+    <div class="term mt-4">
+      <div class="term-bar">
+        <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
+        <span class="term-title">share links · cli &amp; instant revocation</span>
+        <button class="copy-btn" type="button" data-copy>copy</button>
+      </div>
+      <pre class="term-body"><code># 1. Mint a participant link (zero-account chat + Live App edit):
+glue job share &lt;job-id&gt; --server http://127.0.0.1:8800 \
+  --token "$GW_TOKEN" --role participant --label "Guest Collab" \
+  --ttl 24h --qr
+
+# 2. Mint an App-Only viewer link (hides transcript &amp; code chrome):
+glue job share &lt;job-id&gt; --server http://127.0.0.1:8800 \
+  --token "$GW_TOKEN" --role viewer --app-only \
+  --label "Stakeholder Demo" --ttl 24h
+
+# 3. List active links or revoke immediately (instant 401 lockout):
+glue job shares &lt;job-id&gt; --server http://127.0.0.1:8800 \
+  --token "$GW_TOKEN"
+glue job unshare &lt;job-id&gt; &lt;share-id&gt; \
+  --server http://127.0.0.1:8800 --token "$GW_TOKEN"</code></pre>
+    </div>
+
+    <div class="cap-grid mt-6">
+      <div class="shot-frame">
+        <img src="/tutorial/share-drawer.png" alt="Owner Share Workspace drawer in Glue WebUI" loading="lazy" />
+        <div class="shot-caption">Owner Share drawer: role selector, TTL, label, copy link, and one-click revoke.</div>
+      </div>
+      <div class="shot-frame">
+        <img src="/tutorial/app-only.png" alt="Full-bleed App-Only guest view showing Kyoto Trip Votes with zero code chrome" loading="lazy" />
+        <div class="shot-caption">App-Only guest shell: clean full-bleed app with zero diffs, logs, or owner actions.</div>
+      </div>
+    </div>
+
+    <p class="mt-6">
+      Open the <code>/s/share_...</code> URL in an <strong>Incognito window</strong>:
+      without creating any account, <code>glue-gateway</code> wakes the suspended AX sandbox
+      (<strong>~1.4s</strong> end to end), renders the Live App with the persisted vote count
+      intact, lets a <code>participant</code> guest ask the agent to tweak the app (auto-reloading
+      the iframe on <code>turn_end</code>), and locks the guest out with <code>401</code> the instant
+      the owner revokes the share.
+    </p>
+
+    <div class="term mt-6">
+      <div class="term-bar">
+        <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
+        <span class="term-title">share role RBAC matrix</span>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="cmd-table">
+          <thead>
+            <tr>
+              <th>Role / Mode</th>
+              <th>Allowed</th>
+              <th>Blocked (403)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {shareRoles.map((r) => (
+              <tr>
+                <td><code>{r.role}</code></td>
+                <td>{r.allowed}</td>
+                <td>{r.blocked}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </Section>
+
+  <Section num="06" id="skills-mcp" eyebrow="Step 4 · Skills, Memory &amp; Teleport" title="Open-file Skills, AX Workspace MCP, and teleporting home.">
+    <p>
+      Instead of hiding agent skills and team memory in a proprietary SaaS database, Glue
+      loads plain, Git-tracked Markdown files directly from the workspace on every turn —
+      and auto-wires any MCP servers declared by an AX <code>Workspace</code>:
+    </p>
+    <div class="term mt-5">
+      <div class="term-bar">
+        <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
+        <span class="term-title">portable space files &amp; ax workspace binding</span>
+        <button class="copy-btn" type="button" data-copy>copy</button>
+      </div>
+      <pre class="term-body"><code># Workspace layout auto-loaded by jobs/spacecontext.go:
+MEMORY.md                         # shared team memory (or .glue/MEMORY.md)
+.glue/skills/design-system.md     # open-file Markdown skill
+.ax/skills/deploy/SKILL.md        # AX-standard skill directory
+.glue/app/index.html              # Live Sandbox App (+ atomic ./kv in data.json)
+
+# Attach a pre-warmed AX Workspace (auto-loads $AX_MCP_CONFIG_FILE / /run/ax/mcp.json):
+glue --remote --workspace team-docs "Audit API docs against handlers"
+
+# Bring collaborative edits + redacted session briefing home into your local coding TUI:
+glue job teleport &lt;job-id&gt; --server http://127.0.0.1:8800 --token "$GW_TOKEN"</code></pre>
+    </div>
+  </Section>
+
+  <Section num="07" id="verify" tone="soft" eyebrow="Exit Gate &amp; Troubleshooting" title="Run the automated end-to-end gate on your cluster.">
+    <p>
+      Want to verify every single guarantee above automatically — zero-secret Secret labels,
+      split-screen Live App creation, idle suspend, <code>viewer</code> 403 RBAC, incognito
+      guest wakeup &amp; KV persistence, live edit, App-Only shell, revocation 401, and
+      <code>glue job teleport</code>? Run the repository's Phase 5 exit gate:
+    </p>
+    <div class="term mt-4">
+      <div class="term-bar">
+        <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
+        <span class="term-title">one-command live cluster verification</span>
+        <button class="copy-btn" type="button" data-copy>copy</button>
+      </div>
+      <pre class="term-body"><code>KUBE_CONTEXT="$KUBE_CONTEXT" ./scripts/demo/shared-spaces.sh</code></pre>
+    </div>
+    <div class="term mt-4">
+      <div class="term-bar">
+        <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
+        <span class="term-title">recorded live output · y8s (kubernetes v1.38 · ax main · substrate v1.1.0)</span>
+      </div>
+      <pre class="term-body"><code>  glue-ax-credentials label <span class="tok-g">ax.io/credential=true</span>
+  glue-gateway-secrets keys: GLUE_GATEWAY_TOKEN GLUE_GITHUB_TOKEN
+  Created interactive space: <span class="tok-b">job-30394f66b472</span>
+  suspend poll 7: status=<span class="tok-a">suspended</span>
+  viewer RBAC verified: POST /messages=<span class="tok-g">403</span>, PUT /apps/kv=<span class="tok-g">403</span>
+  guest_wakeup_and_kv_ms=<span class="tok-g">1407</span>
+  teleported KYOTO_NOTES.md verified locally!
+<span class="tok-g">SHARED-SPACES E2E PASS</span> (cluster=y8s job=job-30394f66b472)</code></pre>
+    </div>
+
+    <div class="cap-grid mt-8">
+      {troubleshoot.map((item) => (
+        <div class="cap-card">
+          <h3>{item.title}</h3>
+          <p set:html={item.body}></p>
+        </div>
+      ))}
+    </div>
+
+    <div class="flex flex-wrap items-center gap-3 mt-10">
+      <a href="/" class="btn btn-ghost">[ ← back to glue overview ]</a>
+      <a href="https://github.com/erain/glue" class="btn btn-solid" rel="noopener">[ star &amp; contribute on github ]</a>
+    </div>
+  </Section>
+
+  <script is:inline>
+    document.querySelectorAll("[data-copy]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const pre = btn.closest(".term")?.querySelector("pre");
+        if (!pre) return;
+        const text = pre.textContent || "";
+        try {
+          await navigator.clipboard.writeText(text.trim());
+          btn.dataset.copied = "1";
+          btn.textContent = "copied";
+          setTimeout(() => {
+            delete btn.dataset.copied;
+            btn.textContent = "copy";
+          }, 1500);
+        } catch {
+          btn.textContent = "failed";
+        }
+      });
+    });
+  </script>
+</Base>
